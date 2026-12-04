@@ -1,0 +1,453 @@
+"""
+Password Strength Checker
+=========================
+Evaluates a password on length, character variety (lowercase, uppercase,
+digits, special characters), and common weaknesses (well-known passwords,
+repeats, sequences, keyboard walks).
+
+Usage:
+    python password_strength_checker.py                 # interactive (hidden input)
+    python password_strength_checker.py -p "MyP@ssw0rd" # inline (visible in shell history)
+    python password_strength_checker.py --demo          # run the built-in examples
+    python password_strength_checker.py --version
+
+Library use:
+    from password_strength_checker import check_password_strength
+    result = check_password_strength("Tr0ub4dor&3")
+    print(result.score, result.label, result.feedback)
+"""
+
+from __future__ import annotations
+
+import argparse
+import getpass
+import math
+import re
+import string
+import sys
+from dataclasses import dataclass, field
+
+__version__ = "1.0.0"
+
+# --------------------------------------------------------------------------
+# Configuration
+# --------------------------------------------------------------------------
+
+MIN_LENGTH = 8          # NIST SP 800-63B minimum for a single-factor password
+GOOD_LENGTH = 12        # below this, a password is capped at "Moderate"
+STRONG_LENGTH = 16
+
+SPECIAL_CHARS = string.punctuation  # !"#$%&'()*+,-./:;<=>?@[\]^_`{|}~
+
+# A small illustrative blocklist. In production, load a real list such as
+# rockyou.txt or the Have I Been Pwned "Pwned Passwords" top-N file.
+COMMON_PASSWORDS = {
+    "password", "password1", "password123", "passw0rd", "p@ssw0rd", "p@ssword",
+    "123456", "12345678", "123456789", "1234567890", "qwerty", "qwerty123",
+    "abc123", "letmein", "welcome", "welcome1", "admin", "admin123", "root",
+    "iloveyou", "monkey", "dragon", "sunshine", "princess", "football",
+    "baseball", "master", "shadow", "superman", "batman", "trustno1",
+    "india123", "indian", "krishna", "shivanshu", "computer", "secret",
+    "changeme", "default", "login", "starwars", "whatever", "freedom",
+}
+
+# Words and names that show up in every cracking dictionary. Matched as whole
+# chunks of the password, so "passphrase" does not trigger "pass".
+COMMON_WORDS = {
+    "password", "passwd", "admin", "root", "login", "welcome", "secret",
+    "master", "dragon", "monkey", "sunshine", "princess", "football",
+    "baseball", "superman", "batman", "shadow", "freedom", "iloveyou",
+    "krishna", "shivanshu", "shiva", "ganesh", "india", "bharat", "mumbai",
+    "delhi", "chennai", "kolkata", "cricket", "google", "facebook", "amazon",
+    "computer", "letmein", "changeme", "default", "guest", "love", "baby",
+    "angel", "money", "happy", "summer", "winter", "spring", "autumn",
+    "monsoon", "january", "february", "march", "april", "june", "july",
+    "august", "september", "october", "november", "december",
+}
+
+# Runs of three or more consecutive characters: abc, 321, xyz
+SEQUENCE_PATTERN = re.compile(
+    r"(?:abc|bcd|cde|def|efg|fgh|ghi|hij|ijk|jkl|klm|lmn|mno|nop|opq|pqr|"
+    r"qrs|rst|stu|tuv|uvw|vwx|wxy|xyz|"
+    r"cba|dcb|edc|fed|gfe|hgf|ihg|jih|kji|lkj|mlk|nml|onm|pon|qpo|rqp|"
+    r"srq|tsr|uts|vut|wvu|xwv|yxw|zyx|"
+    r"012|123|234|345|456|567|678|789|890|"
+    r"210|321|432|543|654|765|876|987|098)",
+    re.IGNORECASE,
+)
+
+KEYBOARD_WALKS = (
+    "qwerty", "asdf", "zxcv", "qazwsx", "1qaz", "2wsx", "1q2w3e", "zaq12wsx",
+)
+
+
+# --------------------------------------------------------------------------
+# Result object
+# --------------------------------------------------------------------------
+
+@dataclass
+class StrengthResult:
+    score: int                          # 0-100
+    label: str                          # Very Weak ... Very Strong
+    length: int
+    has_lower: bool
+    has_upper: bool
+    has_digit: bool
+    has_special: bool
+    unique_chars: int
+    entropy_bits: float                 # rough guessability estimate
+    feedback: list[str] = field(default_factory=list)
+    warnings: list[str] = field(default_factory=list)
+
+    def to_dict(self) -> dict:
+        return {
+            "score": self.score,
+            "label": self.label,
+            "length": self.length,
+            "checks": {
+                "lowercase": self.has_lower,
+                "uppercase": self.has_upper,
+                "digit": self.has_digit,
+                "special": self.has_special,
+                "min_length": self.length >= MIN_LENGTH,
+            },
+            "unique_chars": self.unique_chars,
+            "entropy_bits": round(self.entropy_bits, 1),
+            "feedback": self.feedback,
+            "warnings": self.warnings,
+        }
+
+    def report(self, show_password: bool = False) -> str:
+        bar_filled = round(self.score / 5)          # 20 blocks for 100 points
+        bar = "#" * bar_filled + "-" * (20 - bar_filled)
+
+        def tick(flag: bool) -> str:
+            return "yes" if flag else "no "
+
+        lines = [
+            f"Score      : {self.score}/100  [{bar}]  {self.label}",
+            f"Length     : {self.length} characters",
+            f"Lowercase  : {tick(self.has_lower)}    Uppercase : {tick(self.has_upper)}",
+            f"Digits     : {tick(self.has_digit)}    Symbols   : {tick(self.has_special)}",
+            f"Unique     : {self.unique_chars} distinct characters",
+            f"Entropy    : ~{self.entropy_bits:.1f} bits",
+        ]
+        if self.warnings:
+            lines.append("")
+            lines.append("Warnings:")
+            lines += [f"  ! {w}" for w in self.warnings]
+        if self.feedback:
+            lines.append("")
+            lines.append("How to improve:")
+            lines += [f"  - {f}" for f in self.feedback]
+        if not self.feedback and not self.warnings:
+            lines.append("")
+            lines.append("No weaknesses found. This password looks solid.")
+        return "\n".join(lines)
+
+
+# --------------------------------------------------------------------------
+# Core checker
+# --------------------------------------------------------------------------
+
+def _charset_size(password: str) -> int:
+    """Approximate the size of the character pool the password draws from."""
+    size = 0
+    if any(c in string.ascii_lowercase for c in password):
+        size += 26
+    if any(c in string.ascii_uppercase for c in password):
+        size += 26
+    if any(c in string.digits for c in password):
+        size += 10
+    if any(c in SPECIAL_CHARS for c in password):
+        size += len(SPECIAL_CHARS)
+    if any(c in string.whitespace for c in password):
+        size += 1
+    if any(ord(c) > 127 for c in password):
+        size += 100
+    return max(size, 1)
+
+
+def _entropy_bits(password: str) -> float:
+    """log2(pool_size) * length -- an upper bound, ignores patterns."""
+    if not password:
+        return 0.0
+    return len(password) * math.log2(_charset_size(password))
+
+
+def _dictionary_chunks(password: str, min_len: int = 4) -> list[str]:
+    """Whole alphabetic chunks of the password that appear in COMMON_WORDS."""
+    hits: list[str] = []
+    for chunk in re.split(r"[^A-Za-z]+", password):
+        low = chunk.lower()
+        if len(low) >= min_len and low in COMMON_WORDS and low not in hits:
+            hits.append(low)
+    return hits
+
+
+def _has_repeat_run(password: str, run: int = 3) -> bool:
+    """True for 'aaa', '1111', 'ababab'-style repetition."""
+    for i in range(len(password) - run + 1):
+        chunk = password[i:i + run]
+        if len(set(chunk)) == 1:
+            return True
+    # whole-password repetition, e.g. "abcabcabc"
+    for size in range(1, len(password) // 2 + 1):
+        if len(password) % size == 0 and password == password[:size] * (len(password) // size):
+            return True
+    return False
+
+
+def check_password_strength(password: str) -> StrengthResult:
+    """Evaluate `password` and return a StrengthResult."""
+    if password is None:
+        password = ""
+
+    length = len(password)
+    has_lower = any(c.islower() for c in password)
+    has_upper = any(c.isupper() for c in password)
+    # Letters outside a-z/A-Z (Devanagari, Tamil, CJK, ...) carry no case, so
+    # treat them as letter coverage instead of failing both case checks.
+    if not (has_lower or has_upper) and any(c.isalpha() for c in password):
+        has_lower = True
+    has_digit = any(c.isdigit() for c in password)
+    has_special = any(c in SPECIAL_CHARS for c in password)
+    unique = len(set(password))
+
+    feedback: list[str] = []
+    warnings: list[str] = []
+    score = 0
+
+    # ---- 1. Length (the single biggest factor) -----------------------------
+    if length >= STRONG_LENGTH:
+        score += 40
+    elif length >= GOOD_LENGTH:
+        score += 35
+    elif length >= MIN_LENGTH:
+        score += 25
+    else:
+        score += length * 3                      # 0-21 for too-short input
+
+    if length < MIN_LENGTH:
+        feedback.append(
+            f"Use at least {MIN_LENGTH} characters - you have {length}. "
+            f"Aim for {GOOD_LENGTH}+."
+        )
+    elif length < GOOD_LENGTH:
+        feedback.append(
+            f"Longer is stronger: {GOOD_LENGTH}+ characters resists guessing far better "
+            f"than {length}."
+        )
+
+    # ---- 2. Character variety ---------------------------------------------
+    if has_lower:
+        score += 10
+    else:
+        feedback.append("Add lowercase letters (a-z).")
+
+    if has_upper:
+        score += 15
+    else:
+        feedback.append("Add uppercase letters (A-Z).")
+
+    if has_digit:
+        score += 15
+    else:
+        feedback.append("Add at least one number (0-9).")
+
+    if has_special:
+        score += 20
+    else:
+        feedback.append("Add a special character such as ! @ # $ % & * ?")
+
+    # Bonus for genuine variety rather than padding with one repeated char
+    if length and unique >= max(4, length * 0.7):
+        score += 5
+
+    # ---- 3. Penalties ------------------------------------------------------
+    lowered = password.lower()
+
+    if lowered in COMMON_PASSWORDS:
+        score = min(score, 10)
+        warnings.append(
+            "This is one of the most commonly used passwords - it would be "
+            "cracked almost instantly. Choose something unique."
+        )
+
+    if _has_repeat_run(password):
+        score -= 10
+        warnings.append(
+            "Repeated characters or patterns detected (e.g. 'aaa', 'ababab'). "
+            "Repetition adds length but no real strength."
+        )
+
+    if SEQUENCE_PATTERN.search(password):
+        score -= 10
+        warnings.append(
+            "A sequential run was found (e.g. 'abc', '123', '987'). "
+            "Attackers try these first."
+        )
+
+    if any(walk in lowered for walk in KEYBOARD_WALKS):
+        score -= 10
+        warnings.append(
+            "A keyboard pattern was found (e.g. 'qwerty', 'asdf', '1qaz'). "
+            "These are in every cracking wordlist."
+        )
+
+    guessable = False   # a date or dictionary word makes the password predictable
+
+    if re.search(r"(19|20)\d{2}", password):
+        score -= 10
+        guessable = True
+        warnings.append(
+            "It contains what looks like a year - birth years and dates are "
+            "easy to guess."
+        )
+
+    words = _dictionary_chunks(password)
+    if words:
+        score -= 10
+        guessable = True
+        found = ", ".join(f"'{w}'" for w in words)
+        warnings.append(
+            f"It contains a common word or name ({found}). Dictionary attacks "
+            "try these before anything else."
+        )
+
+    if guessable:
+        feedback.append(
+            "Replace the word, name or year with something random - four "
+            "unrelated words or a password-manager generated string."
+        )
+
+    if length and unique == 1:
+        score = 0
+        warnings.append("Every character is identical.")
+
+    if password.strip() != password:
+        warnings.append("Leading or trailing spaces are easy to mistype; avoid them.")
+
+    # ---- 4. Type-diversity floor ------------------------------------------
+    types_used = sum([has_lower, has_upper, has_digit, has_special])
+    if types_used <= 1 and length:
+        score -= 10
+        warnings.append(
+            "Only one type of character is used. Mixing letters, numbers and "
+            "symbols multiplies the number of guesses needed."
+        )
+
+    # ---- 5. Hard caps ------------------------------------------------------
+    if length < MIN_LENGTH:
+        score = min(score, 25)          # cannot be better than Weak when too short
+    elif length < GOOD_LENGTH:
+        score = min(score, 59)          # cannot reach Strong below GOOD_LENGTH
+    if guessable:
+        score = min(score, 59)          # a word or date caps it at Moderate
+
+    score = max(0, min(100, score))
+
+    # ---- 6. Label ----------------------------------------------------------
+    if score < 20:
+        label = "Very Weak"
+    elif score < 40:
+        label = "Weak"
+    elif score < 60:
+        label = "Moderate"
+    elif score < 80:
+        label = "Strong"
+    else:
+        label = "Very Strong"
+
+    # ---- 7. Encouragement for already-good passwords ----------------------
+    if label in ("Strong", "Very Strong"):
+        feedback = [f for f in feedback if f.startswith("Longer is stronger")]
+        if not feedback and not warnings:
+            feedback.append(
+                "Store it in a password manager and never reuse it across sites."
+            )
+        elif not feedback:
+            feedback.append(
+                "Otherwise good. Consider a passphrase of 4+ random words for "
+                "even more strength."
+            )
+
+    return StrengthResult(
+        score=score,
+        label=label,
+        length=length,
+        has_lower=has_lower,
+        has_upper=has_upper,
+        has_digit=has_digit,
+        has_special=has_special,
+        unique_chars=unique,
+        entropy_bits=_entropy_bits(password),
+        feedback=feedback,
+        warnings=warnings,
+    )
+
+
+# --------------------------------------------------------------------------
+# CLI
+# --------------------------------------------------------------------------
+
+DEMO_PASSWORDS = [
+    "123456",
+    "password",
+    "abc123",
+    "Summer2024",
+    "Tr0ub4dor&3",
+    "correct-horse-battery-staple",
+    "Xk9#mQ2$vL7@pR4!",
+    "",
+]
+
+
+def _run_demo() -> None:
+    for pwd in DEMO_PASSWORDS:
+        shown = pwd if pwd else "(empty string)"
+        print("=" * 62)
+        print(f"Password: {shown}")
+        print("=" * 62)
+        print(check_password_strength(pwd).report())
+        print()
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(
+        description="Check how strong a password is and how to improve it.",
+    )
+    parser.add_argument("-p", "--password", help="password to check (omit for a hidden prompt)")
+    parser.add_argument("--json", action="store_true", help="print the result as JSON")
+    parser.add_argument("--demo", action="store_true", help="run the built-in examples")
+    parser.add_argument("--version", action="version", version=f"password_strength_checker {__version__}")
+    args = parser.parse_args(argv)
+
+    if args.demo:
+        _run_demo()
+        return 0
+
+    if args.password is not None:
+        password = args.password
+    else:
+        try:
+            password = getpass.getpass("Enter password (input hidden): ")
+        except (KeyboardInterrupt, EOFError):
+            print("\nCancelled.", file=sys.stderr)
+            return 130
+
+    result = check_password_strength(password)
+
+    if args.json:
+        import json
+        print(json.dumps(result.to_dict(), indent=2))
+    else:
+        print()
+        print(result.report())
+        print()
+
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
